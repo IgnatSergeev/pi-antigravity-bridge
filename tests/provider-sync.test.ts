@@ -1,0 +1,741 @@
+// Provider wiring for sync handoff mode (opt-in via AGY_HANDOFF=sync):
+//
+//   1. Sync dispatch shape: fresh conversations ride a gate-open prompt with
+//      no context block and no digest fallback; warm conversations ride the
+//      owed delta as the framed history block.
+//   2. The sync settle persists the zeroed record (lastMessageCount 0, sync
+//      snapshot, no digest watermark fields) and never emits digest events.
+//   3. Digest mode stays byte-identical: no AGY_HANDOFF means the digest
+//      flow, and stream-json never syncs even when the env asks for it.
+//   4. The churn gate: a session latched digestFallback runs the digest flow
+//      again, and three consecutive warm-session rebuilds latch it.
+//
+// Harness mirrors tests/provider-fallback.test.ts (fake driver + real store).
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, test } from "vitest";
+import {
+	normalizeContext,
+	type Api,
+	type Message,
+	type Model,
+	type SimpleStreamOptions,
+	type TranscriptContext,
+	type Usage,
+} from "@earendil-works/pi-ai";
+import { ToolRoundTrips, createStreamSimple, SYSTEM_PROMPT_PREAMBLE, SYSTEM_PROMPT_UPDATE_PREAMBLE, hashSysPrompt } from "../src/provider.js";
+import { SessionStore } from "../src/sessions.js";
+import { measurePromptFrame, OUTBOUND_FRAME_BUDGET_BYTES } from "../src/acp/frame-pack.js";
+import type { StreamDriver, DriverTurnRequest } from "../src/driver.js";
+import type { DriverActivity, TurnHandle, TurnOutcome } from "../src/driver-types.js";
+
+const SYS = "You are pi. Follow AGENTS.md.";
+
+const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+const fakeAgentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sync-home-"));
+process.env.PI_CODING_AGENT_DIR = path.join(fakeAgentRoot, ".pi", "agent");
+afterAll(() => {
+	if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+	fs.rmSync(fakeAgentRoot, { recursive: true, force: true });
+});
+
+const model: Model<Api> = {
+	id: "gemini-flash",
+	name: "Gemini 3.8 Flash",
+	api: "agy-bridge" as Api,
+	provider: "antigravity",
+	baseUrl: "agy-bridge://antigravity",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 65_536,
+};
+
+function zeroUsage(): Usage {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+function user(content: string, ts = 1000): Message {
+	return { role: "user", content, timestamp: ts };
+}
+
+function foreignUser(content: string, ts: number): Message {
+	return { role: "user", content, timestamp: ts };
+}
+
+function ownTurn(text: string, ts = 2000): Message {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "agy-bridge" as never,
+		provider: "antigravity",
+		model: model.id,
+		usage: zeroUsage(),
+		stopReason: "stop",
+		timestamp: ts,
+	};
+}
+
+interface TurnScript {
+	conversationId: string;
+	response?: string;
+	activities?: DriverActivity[];
+	/** When set, the turn resolves as a failed outcome (ERROR, terminal). */
+	failure?: string;
+	/** Fire onSessionLoadFailed (ignore its rebuild input) before resolving. */
+	fireLoadFail?: boolean;
+	/** When set, the turn parks on a bridge tool call so the next pass runs as a live continuation. */
+	parkCall?: { id: string; name: string; args?: Record<string, unknown> };
+}
+
+function makeFakeDriver(
+	scripts: TurnScript[],
+	requests: DriverTurnRequest[],
+	roundTripsRef: { current?: ToolRoundTrips },
+): StreamDriver {
+	let idx = 0;
+	let parkedHandle: TurnHandle | null = null;
+	let lastConv: string | undefined;
+	const driver = {
+		get activeHandle() {
+			return parkedHandle;
+		},
+		kickIdle: () => {},
+		// Production reentry() is repeatable (returns the live handle without
+		// clearing it): the steer-carry probe and the continuation branch both
+		// consult it in one pass.
+		reentry: () => parkedHandle,
+		snapshot: () => ({ state: "ready", conversationId: lastConv, stats: {} }),
+		run: async (opts: DriverTurnRequest) => {
+			requests.push(opts);
+			const script = scripts[Math.min(idx, scripts.length - 1)]!;
+			idx += 1;
+			lastConv = script.conversationId;
+			if (script.fireLoadFail) opts.onSessionLoadFailed?.({ sessionId: script.conversationId, error: "session/load failed (fake)" });
+			const outcome: TurnOutcome = script.failure
+				? {
+						status: "ERROR",
+						response: "",
+						finished: true,
+						aborted: false,
+						conversationId: script.conversationId,
+						modelOutputSeen: false,
+						sawResult: true,
+						promptAttempted: true,
+						promptTerminal: true,
+						error: script.failure,
+					}
+				: {
+						status: "OK",
+						response: script.response ?? "ok",
+						finished: true,
+						aborted: false,
+						conversationId: script.conversationId,
+						modelOutputSeen: true,
+						sawResult: true,
+						promptAttempted: true,
+						promptTerminal: true,
+					};
+			const activities = [...(script.activities ?? [])];
+			const external: DriverActivity[] = [];
+			const handle: TurnHandle = {
+				id: `fake-turn-${idx}`,
+				outcome: Promise.resolve(outcome),
+				next: async () => external.shift() ?? activities.shift() ?? null,
+				pushExternal: (ev: DriverActivity) => {
+					external.push(ev);
+				},
+			} as unknown as TurnHandle;
+			if (script.parkCall) {
+				parkedHandle = handle;
+				const { id, name, args } = script.parkCall;
+				void roundTripsRef.current?.onToolCall(id, name, args ?? {}, new AbortController().signal);
+			}
+			return handle;
+		},
+	};
+	return driver as unknown as StreamDriver;
+}
+
+function withEnv(values: Record<string, string>, fn: () => Promise<void>): Promise<void> {
+	const prev: Record<string, string | undefined> = {};
+	for (const [k, v] of Object.entries(values)) {
+		prev[k] = process.env[k];
+		process.env[k] = v;
+	}
+	return fn().finally(() => {
+		for (const [k, v] of Object.entries(prev)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	});
+}
+
+interface Harness {
+	requests: DriverTurnRequest[];
+	logs: Array<{ event: string; data?: unknown; level?: string }>;
+	store: SessionStore;
+	dir: string;
+	engine: "acp" | "stream-json";
+}
+
+function harness(scripts: TurnScript[], engine: "acp" | "stream-json" = "acp"): Harness {
+	const requests: DriverTurnRequest[] = [];
+	const logs: Harness["logs"] = [];
+	const roundTripsRef: { current?: ToolRoundTrips } = {};
+	const driver = makeFakeDriver(scripts, requests, roundTripsRef);
+	const roundTrips = new ToolRoundTrips(driver);
+	roundTripsRef.current = roundTrips;
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sync-"));
+	const store = new SessionStore(path.join(dir, "sessions.json"));
+	const streamSimple = createStreamSimple({
+		entries: [{ id: model.id, full: "gemini-3.8-flash" }],
+		store,
+		driver,
+		...(engine === "acp" ? { acpDriver: driver, engine } : { engine }),
+		roundTrips,
+		log: (event, data, level) => logs.push({ event, data, level }),
+	});
+	const h: Harness = { requests, logs, store, dir, engine };
+	(h as Harness & { stream: unknown }).stream = streamSimple;
+	return h;
+}
+
+async function runTurn(h: Harness, messages: Message[], systemPrompt?: string): Promise<void> {
+	const streamFn = (h as Harness & { stream: ReturnType<typeof createStreamSimple> }).stream;
+	const ctx: TranscriptContext = normalizeContext({ systemPrompt, messages });
+	const stream = streamFn(model, ctx, { cwd: h.dir, sessionId: "s-1" } as unknown as SimpleStreamOptions);
+	for await (const ev of stream) void ev;
+}
+
+async function readRecord(h: Harness): Promise<Record<string, unknown>> {
+	await h.store.flush();
+	const raw = fs.readFileSync(path.join(h.dir, "sessions.json"), "utf8");
+	const all = JSON.parse(raw) as Record<string, Record<string, unknown>>;
+	const key = Object.keys(all)[0]!;
+	return all[key] as Record<string, unknown>;
+}
+
+function cleanup(h: Harness): void {
+	fs.rmSync(h.dir, { recursive: true, force: true });
+}
+
+const promptText = (req: DriverTurnRequest | undefined): string =>
+	(req?.prompt ?? "");
+
+test("sync mode: fresh conversation dispatches gate-open prompt without a context block", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([{ conversationId: "conv-1" }]);
+		try {
+			await runTurn(h, [user("first task", 1)], SYS);
+			const req = h.requests[0];
+			assert.ok(req, "the turn dispatched");
+			assert.equal(req.conversationId, null, "a fresh sync conversation binds nothing");
+			assert.ok(promptText(req).includes("first task"), "the user run is the prompt");
+			assert.equal(req.contextBlock, undefined, "no history exists on the first turn");
+			assert.equal(req.fallback, undefined, "sync builds no digest fallback");
+			assert.ok(h.logs.some((l) => l.event === "sync-plan"), "the sync plan is logged");
+			assert.ok(!h.logs.some((l) => l.event === "digest"), "digest telemetry stays silent");
+			const record = await readRecord(h);
+			assert.equal(record.conversationId, "conv-1");
+			assert.equal(record.lastMessageCount, 0, "the zeroed persist contract");
+			assert.ok(record.sync && typeof record.sync === "object", "the sync snapshot persists");
+			assert.equal(record.digestBoundary, undefined, "no digest watermark on sync records");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: warm conversation re-binds and ships the foreign delta as history", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([
+			{ conversationId: "conv-1", response: "gamma-turn", activities: [{ type: "text", delta: "gamma-turn" } as DriverActivity] },
+			{ conversationId: "conv-1" },
+		]);
+		try {
+			// turn 1: [a] settles; turn 2 grows a foreign-provider exchange
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			await runTurn(
+				h,
+				[user("alpha-root", 1), ownTurn("gamma-turn", 2), foreignUser("from other agent", 3), ownTurn("foreign reply", 4), user("b", 5)],
+				SYS,
+			);
+			assert.equal(h.requests.length, 2);
+			const warm = h.requests[1]!;
+			assert.equal(warm.conversationId, "conv-1", "the warm session re-binds");
+			assert.ok(!promptText(warm).includes(SYS), "gate stays closed on a warm conversation");
+			const block = warm.contextBlock as { uri: string; text: string } | undefined;
+			assert.ok(block, "the owed delta ships as the history block");
+			assert.equal(block.uri, "urn:pi-bridge:history:v1");
+			assert.ok(block.text.includes("from other agent"), "the foreign exchange is the delta");
+			assert.ok(!block.text.includes("alpha-root"), "checkpoint-covered history stays out");
+			assert.ok(!block.text.includes("gamma-turn"), "the echoed assistant absorbed into the checkpoint");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: a changed prompt on a warm conversation ships one update block (issue #45)", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const h = harness([{ conversationId: "conv-1" }, { conversationId: "conv-1" }]);
+		try {
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			await runTurn(
+				h,
+				[user("alpha-root", 1), ownTurn("gamma-turn", 2), user("b", 3)],
+				SYS2,
+			);
+			const warm = h.requests[1]!;
+			const text = promptText(warm);
+			assert.ok(text.startsWith(SYSTEM_PROMPT_UPDATE_PREAMBLE), "the update block leads the warm prompt");
+			assert.ok(text.includes(SYS2));
+			assert.ok(!text.includes(SYSTEM_PROMPT_PREAMBLE), "the fresh preamble never rides an update");
+			const block = warm.contextBlock as { uri: string; text: string } | undefined;
+			assert.ok(block, "the history delta still ships beside the update");
+			await h.store.flush();
+			const record = await readRecord(h);
+			assert.equal(record.systemPromptUpdates, 1, "the settle claims the update");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: a load failure re-plans the prompt claim for the fresh conversation", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const h = harness([
+			{ conversationId: "conv-1", response: "gamma-turn", activities: [{ type: "text", delta: "gamma-turn" } as DriverActivity] },
+			{ conversationId: "conv-2", fireLoadFail: true },
+		]);
+		try {
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			// A warm continue with a changed prompt plans an update ship, but
+			// session/load dies: the swap dispatch is a fresh ship into conv-2
+			// and the settle must claim THAT plan. Keeping the bound plan would
+			// land the dead binding's update claim on the new conversation.
+			await runTurn(h, [user("alpha-root", 1), ownTurn("gamma-turn", 2), user("b", 3)], SYS2);
+			assert.equal(h.requests.length, 2, "one dispatch per turn (the fake ignores the swap input)");
+			const settle = h.logs.find((l) => l.event === "sync-settle");
+			assert.ok(settle, "the re-armed settle ran");
+			await h.store.flush();
+			const record = await readRecord(h);
+			assert.equal(record.conversationId, "conv-2");
+			assert.equal(record.systemPromptHash, hashSysPrompt(SYS2), "the settle claims the swap plan's hash");
+			assert.equal(record.systemPromptUpdates, 0, "the dead binding's update claim never lands");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: a rebuild (branch) reopens with the fresh preamble and the new prompt", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const h = harness([{ conversationId: "conv-1" }, { conversationId: "conv-2" }]);
+		try {
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			// A different root message moves the checkpoint prefix: rebuild into a
+			// fresh conversation carrying the whole history.
+			await runTurn(h, [user("branched-root", 1), user("b", 2)], SYS2);
+			const rebuilt = h.requests[1]!;
+			assert.ok(promptText(rebuilt).startsWith(SYSTEM_PROMPT_PREAMBLE), "a rebuild ships the fresh block");
+			assert.ok(promptText(rebuilt).includes(SYS2));
+			assert.ok(!promptText(rebuilt).includes(SYSTEM_PROMPT_UPDATE_PREAMBLE));
+			await h.store.flush();
+			const record = await readRecord(h);
+			assert.equal(record.conversationId, "conv-2");
+			assert.equal(record.systemPromptUpdates, 0, "a fresh conversation resets the update count");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("digest mode stays the default and writes the digest watermark", async () => {
+	await withEnv({}, async () => {
+		const h = harness([{ conversationId: "conv-1" }]);
+		try {
+			await runTurn(h, [user("first task", 1)], SYS);
+			assert.ok(h.logs.some((l) => l.event === "digest"), "the digest telemetry runs");
+			assert.ok(!h.logs.some((l) => l.event === "sync-plan"), "no sync plan is logged");
+			const record = await readRecord(h);
+			// the system prompt rides context.messages as a message, so the
+			// digest watermark counts it: [system, user] = 2
+			assert.equal(record.lastMessageCount, 2, "the digest watermark advances");
+			assert.equal(record.sync, undefined, "no sync snapshot on digest records");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("stream-json never syncs even when AGY_HANDOFF=sync", async () => {
+	await withEnv({ AGY_HANDOFF: "sync" }, async () => {
+		const h = harness([{ conversationId: "conv-1" }], "stream-json");
+		try {
+			await runTurn(h, [user("first task", 1)], SYS);
+			assert.ok(h.logs.some((l) => l.event === "digest"), "the digest flow ran");
+			assert.ok(!h.logs.some((l) => l.event === "sync-plan"), "sync stays off on stream-json");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("a digestFallback latch forces the digest flow back on", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([{ conversationId: "conv-d" }]);
+		try {
+			// Seed a warm record whose sync state carries the churn latch.
+			await h.store.set("sid:s-1@acp", {
+				conversationId: "conv-old",
+				lastStepIdx: -1,
+				lastMessageCount: 0,
+				sync: { version: 1, epoch: 4, digestFallback: true },
+			});
+			await h.store.flush();
+			await runTurn(h, [user("first task", 1)], SYS);
+			assert.ok(h.logs.some((l) => l.event === "digest"), "the digest flow ran");
+			assert.ok(!h.logs.some((l) => l.event === "sync-plan"), "the latch excludes sync");
+			const req = h.requests[0]!;
+			assert.equal(req.conversationId, "conv-old", "digest reuses the stored binding");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("three consecutive warm-session rebuilds latch digestFallback", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([
+			{ conversationId: "conv-1" },
+			{ conversationId: "conv-2" },
+			{ conversationId: "conv-3" },
+			{ conversationId: "conv-3" },
+		]);
+		try {
+			// Seed a warm record whose checkpoint matches NOTHING (simulating
+			// per-turn context-hook rewrites), then rewrite the transcript's
+			// first message text before every turn so every plan rebuilds.
+			await h.store.set("sid:s-1@acp", {
+				conversationId: "conv-0",
+				lastStepIdx: -1,
+				lastMessageCount: 0,
+				sync: {
+					version: 1,
+					epoch: 0,
+					checkpoint: { entryCount: 1, hash: "0".repeat(64) },
+				},
+			});
+			await h.store.flush();
+			for (let i = 1; i <= 3; i++) {
+				await runTurn(h, [user(`rewritten ${i}`, 1)], SYS);
+			}
+			const latched = await readRecord(h);
+			const syncState = latched.sync as { digestFallback?: boolean } | undefined;
+			assert.equal(syncState?.digestFallback, true, "the churn gate latched after three rebuilds");
+			assert.ok(!h.logs.some((l) => l.event === "digest"), "the first three turns stayed on sync");
+			// The next turn falls back to digest, reusing the stored binding
+			// (a mismatched id would hit the binding-diff delete instead).
+			await runTurn(h, [user("rewritten 4", 1), ownTurn("x", 2), user("after", 3)], SYS);
+			assert.ok(h.logs.some((l) => l.event === "digest"), "the fourth turn ran the digest flow");
+			// The latch must survive the digest settle, or the gate re-opens on
+			// the following turn and the session alternates rebuild/digest.
+			const afterDigest = await readRecord(h);
+			const latch = (afterDigest.sync as { digestFallback?: boolean } | undefined)?.digestFallback;
+			assert.equal(latch, true, "the latch survives the digest turn");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("failure-induced rebuilds never latch the churn gate", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([
+			{ conversationId: "conv-1" },
+			{ conversationId: "conv-e", failure: "boom" },
+			{ conversationId: "conv-e", failure: "boom" },
+			{ conversationId: "conv-e", failure: "boom" },
+			{ conversationId: "conv-5" },
+		]);
+		try {
+			// Turn 1 confirms a checkpoint; turn 2 continues warm but fails
+			// (unconfirmed-turn invalidation); turns 3-4 rebuild over the
+			// invalidReason. Those are failure-induced rebuilds: they must
+			// never count toward the churn latch, or three transient errors
+			// would pin the session to digest for its lifetime.
+			for (let i = 1; i <= 5; i++) {
+				await runTurn(h, [user("stable task", 1)], SYS);
+			}
+			assert.ok(!h.logs.some((l) => l.event === "sync-churn-fallback"), "no churn latch from failures");
+			const plans = h.logs.filter((l) => l.event === "sync-plan");
+			assert.equal(plans.length, 5, "every turn stayed on sync");
+			const lastReq = h.requests[4]!;
+			assert.equal(lastReq.conversationId, null, "the fifth turn still rebuilt fresh over the invalid state");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("a load failure re-arms and settles terminal on the fresh conversation", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([{ conversationId: "conv-fresh", fireLoadFail: true }]);
+		try {
+			// The hook re-plans as a rebuild; the provider must re-arm the
+			// settle (bound+dispatching) or the settle finds a non-settleable
+			// coordinator and forces a second full rebuild next turn.
+			await runTurn(h, [user("only task", 1)], SYS);
+			const settle = h.logs.find((l) => l.event === "sync-settle");
+			assert.equal((settle?.data as { settled?: string } | undefined)?.settled, "terminal", "the re-armed settle terminalized");
+			const rec = await readRecord(h);
+			assert.equal(rec.conversationId, "conv-fresh", "the fresh conversation was adopted");
+			assert.ok((rec.sync as { checkpoint?: unknown } | undefined)?.checkpoint, "the fresh conversation was checkpointed");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("an over-budget history finalizes the turn with a dispatch error", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		// The production-real shape: the oversize rides in the framed HISTORY
+		// (resource block), not the prompt. The dispatch must hard-fail
+		// visibly, not hang the stream; runTurn resolving is the no-hang proof.
+		const h = harness([{ conversationId: "conv-x" }]);
+		try {
+			await runTurn(h, [user("y".repeat(3 * 1024 * 1024 + 4000), 1), ownTurn("r", 2), user("question", 3)], "");
+			const terr = h.logs.find((l) => l.event === "turn-error");
+			assert.ok(terr && (terr.data as { reason?: string })?.reason === "dispatch-failed", "the dispatch failure logged");
+			assert.ok(String((terr.data as { error?: string })?.error).includes("outbound frame budget"), "the refusal names the budget");
+			assert.ok(!h.requests.length, "the oversized frame never reached the driver");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("an over-sized current prompt fails the dispatch with the budget refusal", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		// A lone oversized user message is CURRENT INPUT (no framed history);
+		// inputFor counts the prompt bytes too and must refuse the same way.
+		const h = harness([{ conversationId: "conv-x" }]);
+		try {
+			await runTurn(h, [user("y".repeat(3 * 1024 * 1024 + 4000), 1)], "");
+			const terr = h.logs.find((l) => l.event === "turn-error");
+			assert.ok(terr && (terr.data as { reason?: string })?.reason === "dispatch-failed", "the dispatch failure logged");
+			assert.ok(String((terr.data as { error?: string })?.error).includes("outbound frame budget"), "the refusal names the budget");
+			assert.ok(!h.requests.length, "the oversized frame never reached the driver");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+function toolUseTurn(callId: string, name: string, ts = 4000): Message {
+	return {
+		role: "assistant",
+		content: [{ type: "toolCall", id: callId, name, arguments: {} }],
+		api: "agy-bridge" as never,
+		provider: "antigravity",
+		model: model.id,
+		usage: zeroUsage(),
+		stopReason: "toolUse",
+		timestamp: ts,
+	} as unknown as Message;
+}
+
+function toolResultMsg(callId: string, toolName: string, text: string, ts = 5000): Message {
+	return {
+		role: "toolResult",
+		toolCallId: callId,
+		toolName,
+		content: [{ type: "text", text }],
+		isError: false,
+		timestamp: ts,
+	} as unknown as Message;
+}
+
+test("sync continuation: prefix trimmed mid-turn invalidates instead of checkpointing stale conversation", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([
+			{ conversationId: "conv-1", response: "saw alpha" },
+			{ conversationId: "conv-1", response: "saw beta", parkCall: { id: "c1", name: "read", args: { path: "beta.txt" } } },
+			{ conversationId: "conv-2", response: "fresh answer" },
+		]);
+		try {
+			// Turn 1 establishes a warm sync session on conv-1.
+			await runTurn(h, [user("read alpha", 1)], SYS);
+			// Turn 2 parks on a bridge tool call (read beta.txt) inside conv-1.
+			await runTurn(h, [user("read alpha", 1), ownTurn("saw alpha", 2), user("read beta", 3)], SYS);
+
+			// Before the continuation settles, a context-paging extension trims
+			// Turn 1 out of context.messages and inserts a paging notice.
+			const trimmedContinuation: Message[] = [
+				user("[Context paging notice: older turns evicted]", 3500),
+				user("read beta", 3),
+				toolUseTurn("c1", "read", 4000),
+				toolResultMsg("c1", "read", "beta contents", 5000),
+			];
+			await runTurn(h, trimmedContinuation, SYS);
+
+			const settles = h.logs.filter((l) => l.event === "sync-settle");
+			const contSettle = settles[settles.length - 1]?.data as { settled?: string; reason?: string } | undefined;
+			assert.equal(contSettle?.settled, "invalidated", "diverged continuation must invalidate, not terminalize");
+			assert.equal(contSettle?.reason, "changed-inflight-prefix");
+
+			const recAfterCont = await readRecord(h);
+			assert.equal(
+				(recAfterCont.sync as { invalidReason?: string } | undefined)?.invalidReason,
+				"changed-inflight-prefix",
+				"invalidReason persists for the next user turn",
+			);
+
+			// Turn 3 must rebuild a fresh ACP conversation from the trimmed
+			// transcript instead of continuing warm on the stale conv-1.
+			await runTurn(h, [...trimmedContinuation, ownTurn("saw beta", 6000), user("next question", 7000)], SYS);
+
+			assert.equal(h.requests.length, 3, "turn 3 dispatched a fresh run");
+			const turn3Req = h.requests[2]!;
+			assert.equal(turn3Req.conversationId, null, "turn 3 rebuilt a fresh conversation");
+			assert.ok(turn3Req.contextBlock?.text.includes("read beta"), "trimmed history includes beta turn");
+			assert.ok(!turn3Req.contextBlock?.text.includes("read alpha"), "evicted alpha turn is absent from rebuilt history");
+			assert.ok(!h.logs.some((l) => l.event === "sync-churn-fallback"), "changed-inflight-prefix does not trip churn gate");
+
+			const recAfterTurn3 = await readRecord(h);
+			assert.equal(recAfterTurn3.conversationId, "conv-2", "session adopted the rebuilt conversation");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync continuation: intact prefix still settles terminal and continues warm", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([
+			{ conversationId: "conv-1", response: "saw alpha" },
+			{ conversationId: "conv-1", response: "saw beta", parkCall: { id: "c1", name: "read", args: { path: "beta.txt" } } },
+			{ conversationId: "conv-1", response: "warm answer" },
+		]);
+		try {
+			await runTurn(h, [user("read alpha", 1)], SYS);
+			await runTurn(h, [user("read alpha", 1), ownTurn("saw alpha", 2), user("read beta", 3)], SYS);
+
+			const intactContinuation: Message[] = [
+				user("read alpha", 1),
+				ownTurn("saw alpha", 2),
+				user("read beta", 3),
+				toolUseTurn("c1", "read", 4000),
+				toolResultMsg("c1", "read", "beta contents", 5000),
+			];
+			await runTurn(h, intactContinuation, SYS);
+
+			const settles = h.logs.filter((l) => l.event === "sync-settle");
+			const contSettle = settles[settles.length - 1]?.data as { settled?: string } | undefined;
+			assert.equal(contSettle?.settled, "terminal", "intact continuation settles terminal");
+
+			await runTurn(h, [...intactContinuation, ownTurn("saw beta", 6000), user("next question", 7000)], SYS);
+
+			assert.equal(h.requests.length, 3);
+			assert.equal(h.requests[2]!.conversationId, "conv-1", "turn 3 continues warm on conv-1");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync continuation: a mid-park steer still settles terminal and stays warm", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness([
+			{ conversationId: "conv-1", response: "saw alpha" },
+			{ conversationId: "conv-1", response: "saw beta", parkCall: { id: "c1", name: "read", args: { path: "beta.txt" } } },
+			{ conversationId: "conv-1", response: "steered answer" },
+		]);
+		try {
+			await runTurn(h, [user("read alpha", 1)], SYS);
+			await runTurn(h, [user("read alpha", 1), ownTurn("saw alpha", 2), user("read beta", 3)], SYS);
+
+			// A steer typed mid-park lands right after the tool result (pi's
+			// steering poll) and the steering carrier delivered it into the
+			// same conversation, so a new-user-during-turn plan is not
+			// divergence: settlement must stay terminal and warm.
+			const steeredContinuation: Message[] = [
+				user("read alpha", 1),
+				ownTurn("saw alpha", 2),
+				user("read beta", 3),
+				toolUseTurn("c1", "read", 4000),
+				toolResultMsg("c1", "read", "beta contents", 5000),
+				user("also read gamma", 5200),
+			];
+			await runTurn(h, steeredContinuation, SYS);
+
+			const settles = h.logs.filter((l) => l.event === "sync-settle");
+			const contSettle = settles[settles.length - 1]?.data as { settled?: string; reason?: string } | undefined;
+			assert.equal(contSettle?.settled, "terminal", "steered continuation must stay terminal, not invalidate");
+
+			const recAfterCont = await readRecord(h);
+			assert.equal(recAfterCont.conversationId, "conv-1", "steered continuation keeps the conversation binding");
+			assert.equal((recAfterCont.sync as { invalidReason?: string } | undefined)?.invalidReason, undefined, "no invalidation is persisted");
+
+			await runTurn(h, [...steeredContinuation, ownTurn("steered answer", 6000), user("next question", 7000)], SYS);
+
+			assert.equal(h.requests.length, 3);
+			assert.equal(h.requests[2]!.conversationId, "conv-1", "turn 3 continues warm on conv-1 after the steer");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: an image-heavy history packs under the frame budget instead of failing", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([{ conversationId: "conv-1" }]);
+		const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pack-stage-"));
+		const prevTmpdir = process.env.TMPDIR;
+		process.env.TMPDIR = stageRoot;
+		try {
+			const messages: Message[] = [];
+			for (let i = 0; i < 15; i++) {
+				messages.push({
+					role: "user",
+					content: [{ type: "image", data: Buffer.alloc(300 * 1024, i + 1).toString("base64"), mimeType: "image/png" }],
+					timestamp: i + 1,
+				} as Message);
+				messages.push(ownTurn(`r${i}`, i + 2));
+			}
+			messages.push(user("question", 9000));
+			await runTurn(h, messages, "");
+			const req = h.requests[0];
+			assert.ok(req, "the turn dispatched instead of refusing on the budget");
+			assert.ok(
+				measurePromptFrame({ prompt: req.prompt, images: req.images, contextBlock: req.contextBlock }) <= OUTBOUND_FRAME_BUDGET_BYTES,
+				"the dispatched frame fits the budget",
+			);
+			assert.ok((req.images?.length ?? 0) > 0, "the newest screenshots still ride inline");
+			assert.ok(req.contextBlock?.text.includes("stagedPath"), "offloaded history images point at their staged file");
+			assert.ok(!h.logs.some((l) => l.event === "turn-error"), "no budget refusal was logged");
+		} finally {
+			if (prevTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = prevTmpdir;
+			fs.rmSync(stageRoot, { recursive: true, force: true });
+			cleanup(h);
+		}
+	});
+});
