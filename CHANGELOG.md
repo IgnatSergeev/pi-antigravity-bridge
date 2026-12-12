@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Subscription plan usage published on pi's `usage:plan` event bus (`source: "antigravity-bridge"`), polled periodically via zero-token `agy --print /usage --output-format json` while an Antigravity model is active and a prompt is running. Selects the quota group matching the active model, re-emits from cache on Antigravity model switches, and is configurable via `planUsagePollSec` / `AGY_PLAN_USAGE_POLL_SEC` / `/agy quota poll <1-86400|off>` (default `60`s, `0`/`off` disables background polling). [src/plan-usage.ts](src/plan-usage.ts), [src/config.ts](src/config.ts), [extensions/index.ts](extensions/index.ts), [tests/plan-usage.test.ts](tests/plan-usage.test.ts).
+
 ## [1.23.2] - 2026-12-12
 
 ### Fixed

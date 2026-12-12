@@ -250,12 +250,21 @@ export interface AgyConfig {
 	 *  0 disables the guard. Next-turn effect.
 	 *  Env AGY_INACTIVITY_TIMEOUT_MIN wins over the file. */
 	inactivityTimeoutMin: number;
+	/** Interval in seconds between background `agy --print /usage` polls
+	 *  publishing subscription quota onto pi's `usage:plan` event bus while
+	 *  an Antigravity model is active and a prompt is running. Default 60; 0
+	 *  disables background polling (manual `/agy quota` still emits). Valid
+	 *  range: 0 or 1..86400. Env AGY_PLAN_USAGE_POLL_SEC wins over the file. */
+	planUsagePollSec: number;
 	/** Approval gate over agy NATIVE tool calls (create_file, run_command,
 	 *  ...). pi tools agy calls already pass through pi's gates via the G9
 	 *  round-trip; this covers the rest. Default auto (off until a
 	 *  third-party permission extension is detected). See docs/TODO.md 2.5. */
 	approvals: GateConfig;
 }
+
+export const DEFAULT_PLAN_USAGE_POLL_SEC = 60;
+export const MAX_PLAN_USAGE_POLL_SEC = 86_400;
 
 const DEFAULTS: AgyConfig = {
 	engine: DEFAULT_ENGINE,
@@ -273,6 +282,7 @@ const DEFAULTS: AgyConfig = {
 	systemPrompt: true,
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 5,
+	planUsagePollSec: DEFAULT_PLAN_USAGE_POLL_SEC,
 	approvals: { gateMode: "auto", mode: "ask" },
 	acp: {
 		usageEstimate: "estimate",
@@ -314,6 +324,28 @@ function parseAcpDigestMaxChars(
 	if (label && warnings) {
 		warnings.push(
 			`${label}: ${JSON.stringify(raw)} is not an integer in ${MIN_ACP_DIGEST_MAX_CHARS}..${MAX_ACP_DIGEST_MAX_CHARS}; using default ${fallback}`,
+		);
+	}
+	return fallback;
+}
+
+/** Parse `planUsagePollSec` (0 / "off" disables; integer 1..86400 enables).
+ *  Pass Number.NaN as fallback to detect invalid input from `/agy quota poll`. */
+export function parsePlanUsagePollSec(
+	raw: unknown,
+	fallback: number,
+	label?: string,
+	warnings?: string[],
+): number {
+	if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return fallback;
+	if (typeof raw === "string" && raw.trim().toLowerCase() === "off") return 0;
+	const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
+	if (Number.isSafeInteger(n) && (n === 0 || (n >= 1 && n <= MAX_PLAN_USAGE_POLL_SEC))) {
+		return n;
+	}
+	if (label && warnings) {
+		warnings.push(
+			`${label}: ${JSON.stringify(raw)} is not 0/off or an integer in 1..${MAX_PLAN_USAGE_POLL_SEC}; using default ${fallback}`,
 		);
 	}
 	return fallback;
@@ -567,6 +599,22 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		DEFAULTS.inactivityTimeoutMin,
 	);
 
+	const envPlanUsagePollSec = process.env.AGY_PLAN_USAGE_POLL_SEC;
+	const planUsagePollSec =
+		envPlanUsagePollSec !== undefined
+			? parsePlanUsagePollSec(
+					envPlanUsagePollSec,
+					DEFAULTS.planUsagePollSec,
+					"AGY_PLAN_USAGE_POLL_SEC",
+					parseWarnings,
+				)
+			: parsePlanUsagePollSec(
+					file.planUsagePollSec,
+					DEFAULTS.planUsagePollSec,
+					"planUsagePollSec",
+					parseWarnings,
+				);
+
 	// Approval gate (docs/TODO.md 2.5). Unknown values fall back to "auto"
 	// so a typo can never silently force the gate on.
 	const gateRaw = String(process.env.AGY_APPROVALS ?? file.approvals?.gateMode ?? DEFAULTS.approvals.gateMode).toLowerCase();
@@ -647,6 +695,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		systemPrompt,
 		turnTimeoutMin,
 		inactivityTimeoutMin,
+		planUsagePollSec,
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
 		patchCleanupNotified: file.patchCleanupNotified === true,

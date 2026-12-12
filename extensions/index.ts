@@ -72,13 +72,14 @@ import { agyAuthenticationMessage } from "../src/agy-install.js";
 import { createAgySetupOffer } from "../src/agy-setup.js";
 import { ensureQueuedMessagesDefaults } from "../src/queued-messages.js";
 import type { TurnDriver, TurnOutcome } from "../src/driver-types.js";
-import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyMode, type BridgeTools, type Engine, type ThinkingTier } from "../src/config.js";
+import { configPath, configWarningsMessage, DEFAULT_PLAN_USAGE_POLL_SEC, loadConfig, logsDir, MAX_PLAN_USAGE_POLL_SEC, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, parsePlanUsagePollSec, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyMode, type BridgeTools, type Engine, type ThinkingTier } from "../src/config.js";
 import { agyMissingMessage, ENGINE_SETTINGS_ROW_ID, engineSettingsRow, isAgyInstalled, savedEngineMessage, shouldOfferEnginePicker, showEnginePicker } from "../src/engine-picker.js";
 import { agyVersionVerdict, agyUpdateMessage, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION, MIN_GEMINI_DIR_VERSION, probeGeminiDirFlag, resolveStreamHomeMode } from "../src/agy-version.js";
 import { isValidAgyAgentName, listAgyAgents } from "../src/agents.js";
 import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.js";
 import { spawn } from "node:child_process";
 import { fetchAgyQuota, formatAgyQuotaReport } from "../src/usage.js";
+import { createPlanUsagePoller, type PlanUsagePoller } from "../src/plan-usage.js";
 import { fetchAgyAccount, formatAgyAccountLine } from "../src/account.js";
 import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.js";
 import { showArtifactsBrowser } from "../src/artifacts-ui.js";
@@ -782,10 +783,29 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			fileLog.log("session-compact-rotate-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
 	});
+	const planUsagePoller = createPlanUsagePoller({
+		events: pi.events,
+		fetchQuota: () => {
+			const bin = resolveAgyBinary();
+			if (!isAgyInstalled(bin)) return Promise.resolve(undefined);
+			return fetchAgyQuota(bin);
+		},
+		getPollSec: () => loadConfig().planUsagePollSec,
+		log: (event, data, level) => fileLog.log(event, data, level ?? "info"),
+	});
+	pi.on("agent_start", (_event, ctx) => {
+		planUsagePoller.setActiveModel(ctx.model);
+		planUsagePoller.setRunning(true);
+	});
+	pi.on("agent_end", () => {
+		planUsagePoller.setRunning(false);
+	});
+
 	// Model-switch handoff toast: entering an unbound antigravity model
 	// mid-session opens a fresh agy conversation on the next turn; the
 	// digest re-delivers pi-side context into it. UI only.
 	pi.on("model_select", (event, ctx) => {
+		planUsagePoller.setActiveModel(event.model);
 		try {
 			const msg = handoffToast({
 				api: event.model?.api,
@@ -876,6 +896,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		fileLog,
 		roster,
 		pendingCompactionHandoff,
+		planUsagePoller,
 		checkAgySetup,
 		setActiveUi: (ui) => {
 			activeUi = ui;
@@ -984,6 +1005,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		currentSessionManager = ctx.sessionManager;
 		realmSession ??= joinRealm();
 		if (ctx.hasUI) activeUi = ctx.ui;
+		planUsagePoller.setActiveModel(ctx.model);
 		// First-run engine picker: ask once, on the first interactive start,
 		// which turn engine to use. Skipped headless (ctx.mode !== "tui"),
 		// when AGY_ENGINE is set, or once any config file exists (any save -
@@ -1429,6 +1451,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 	});
 	pi.on("session_shutdown", async () => {
+		planUsagePoller.stop();
 		// The UI is going away; a later auth-url must fall back to stderr
 		// instead of toasting into a dead UI (where it would be lost).
 		activeUi = null;
@@ -1480,6 +1503,7 @@ interface AgyCommandCtx {
 	/** Live subagent roster (folded in the provider); /agy subagents. */
 	roster: SubagentRoster;
 	pendingCompactionHandoff: Set<string>;
+	planUsagePoller: PlanUsagePoller;
 	checkAgySetup: (ctx: { ui: ExtensionUIContext; mode: string }, engine: Engine, explicit?: boolean) => Promise<void>;
 	setActiveUi: (ui: ExtensionUIContext) => void;
 }
@@ -1551,6 +1575,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("bridge tools:", config.bridgeTools),
 		row("digest:", config.digest ? "on" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
+		row("quota poll:", config.planUsagePollSec === 0 ? "off" : `${config.planUsagePollSec}s`),
 		// issue #23: unparseable hand-edited values must not fail silently.
 		...(config.parseWarnings ?? []).map((w, i) => row(i === 0 ? "config warnings:" : "", w)),
 	];
@@ -1952,6 +1977,31 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				return;
 			}
 			if (sub === "quota") {
+				if (val === "poll") {
+					const rawInterval = (args ?? "").trim().split(/\s+/)[2];
+					const cur = loadConfig().planUsagePollSec;
+					if (!rawInterval) {
+						ui?.notify(
+							`Plan usage poll interval: ${cur === 0 ? "off" : `${cur}s`}. Usage: /agy quota poll <1-${MAX_PLAN_USAGE_POLL_SEC}|off>. Default: ${DEFAULT_PLAN_USAGE_POLL_SEC}s (env: AGY_PLAN_USAGE_POLL_SEC).`,
+							"info",
+						);
+						return;
+					}
+					const parsed = parsePlanUsagePollSec(rawInterval, Number.NaN);
+					if (Number.isNaN(parsed)) {
+						ui?.notify(`Invalid poll interval "${rawInterval}". Use 1-${MAX_PLAN_USAGE_POLL_SEC} seconds, or off/0 to disable.`, "error");
+						return;
+					}
+					saveConfig({ planUsagePollSec: parsed });
+					ctx.planUsagePoller.reschedule();
+					ui?.notify(
+						parsed === 0
+							? "Background plan usage polling disabled (manual /agy quota still publishes usage:plan)."
+							: `Plan usage poll interval set to ${parsed}s.`,
+						"info",
+					);
+					return;
+				}
 				// Quota lives in the CLI's Google identity. A pure-ACP install
 				// without the CLI is a supported shape; say what is missing instead
 				// of rendering a fetch failure.
@@ -1972,6 +2022,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						ui?.notify("quota unavailable: agy did not return a /usage payload (see /agy doctor for binary health).", "warning");
 						return;
 					}
+					ctx.planUsagePoller.publishReport(report);
 					ui?.notify(formatAgyQuotaReport(report), "info");
 				} finally {
 					ui?.setStatus("agy-quota", undefined);
